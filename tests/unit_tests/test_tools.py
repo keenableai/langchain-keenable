@@ -613,3 +613,31 @@ def test_objective_at_limit_sent(mock_post: MagicMock) -> None:
     tool = KeenableSearch(api_key="fake-key")  # type: ignore[arg-type]
     tool.invoke({"query": "anything", "objective": " " + "x" * 1000 + " "})
     assert len(mock_post.call_args.kwargs["json"]["objective"]) == 1000
+
+
+# Copied unchanged from the Keenable search tool definition in keenable-sdk
+# (TOOL_FILTERS in rust/src/tools.rs). Do not reword it here.
+_OBJECTIVE_DESCRIPTION = (
+    "Strongly encouraged: always fill this in. Write 2-3 natural sentences, with "
+    "no field labels and no line breaks, that cover: the facts, figures, dates or "
+    "names a useful page would state (only ones you actually know; never guess); "
+    "task context the query does not state (who, where, when, eligibility, date "
+    "window); which kinds of sources count or must be excluded; what is already "
+    "established from earlier steps; and what is still unknown. Do not paste the "
+    "conversation. At most 1,000 characters."
+)
+
+
+def test_objective_is_in_the_schema_the_model_sees_with_the_standard_text() -> None:
+    tool = KeenableSearch(api_key="fake-key")  # type: ignore[arg-type]
+    schema = tool.tool_call_schema.model_json_schema()
+    assert schema["properties"]["objective"]["description"] == _OBJECTIVE_DESCRIPTION
+    assert "objective" in tool.args
+    assert "objective" not in schema.get("required", [])
+
+
+def test_tool_description_points_to_objective() -> None:
+    tool = KeenableSearch(api_key="fake-key")  # type: ignore[arg-type]
+    assert "objective" in tool.description
+    assert "always fill this in" in tool.description
+    assert "personal and confidential" in tool.description
