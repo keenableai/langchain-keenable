@@ -630,16 +630,14 @@ _OBJECTIVE_DESCRIPTION = (
 
 def test_objective_is_in_the_schema_the_model_sees_with_the_standard_text() -> None:
     tool = KeenableSearch(api_key="fake-key")  # type: ignore[arg-type]
-    props = tool.tool_call_schema.model_json_schema()["properties"]
-    assert props["objective"]["description"] == _OBJECTIVE_DESCRIPTION
+    schema = tool.tool_call_schema.model_json_schema()
+    assert schema["properties"]["objective"]["description"] == _OBJECTIVE_DESCRIPTION
     assert "objective" in tool.args
-    assert "required" not in props["objective"]
-    assert "objective" not in tool.tool_call_schema.model_json_schema().get(
-        "required", []
-    )
+    assert "objective" not in schema.get("required", [])
 
 
 def test_tool_description_points_to_objective() -> None:
     tool = KeenableSearch(api_key="fake-key")  # type: ignore[arg-type]
     assert "objective" in tool.description
     assert "always fill this in" in tool.description
+    assert "personal and confidential" in tool.description

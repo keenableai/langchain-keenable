@@ -367,7 +367,8 @@ class KeenableSearch(_KeenableBaseTool):
         "look up information on the web. Input should be a search query, "
         "optionally filtered by site or publication/index date, and with an "
         "objective that states what the search is for "
-        "(strongly encouraged: always fill this in). "
+        "(strongly encouraged: always fill this in). The objective is sent to "
+        "Keenable, so keep personal and confidential details out of it. "
         "Output is a JSON list of the search results."
     )
     args_schema: type[BaseModel] = KeenableSearchInput
