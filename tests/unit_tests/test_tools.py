@@ -18,14 +18,14 @@ _FAKE_RESULTS = [
     {
         "title": "TypeScript Best Practices 2026",
         "url": "https://example.com/ts-best-practices",
-        "description": "A comprehensive guide to modern TypeScript.",
+        "snippet": "A comprehensive guide to modern TypeScript.",
         "published_at": "2026-01-15T10:30:00Z",
         "acquired_at": "2026-01-16T08:12:34Z",
     },
     {
         "title": "Second result",
         "url": "https://example.com/second",
-        "description": "Another result.",
+        "snippet": "Another result.",
         "published_at": "2026-01-10T00:00:00Z",
         "acquired_at": "2026-01-11T00:00:00Z",
     },

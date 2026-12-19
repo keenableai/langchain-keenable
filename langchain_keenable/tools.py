@@ -353,7 +353,7 @@ class KeenableSearch(_KeenableBaseTool):
                 {
                     "title": "TypeScript Best Practices 2026",
                     "url": "https://example.com/ts-best-practices",
-                    "description": "A comprehensive guide ...",
+                    "snippet": "A comprehensive guide ...",
                     "published_at": "2026-01-15T10:30:00Z",
                     "acquired_at": "2026-01-16T08:12:34Z",
                 },
