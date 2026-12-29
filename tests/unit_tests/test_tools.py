@@ -813,7 +813,12 @@ def test_schema_is_not_offered_to_the_model() -> None:
 
 @pytest.mark.parametrize("use_async", [False, True])
 def test_batch_page_error_redacts_key(mock_fetch: FakeAPI, use_async: bool) -> None:
-    error = {"status": 500, "code": "x", "message": "k sk-echo", "more": ["sk-echo"]}
+    error = {
+        "status": 500,
+        "code": "x",
+        "message": "k sk-echo",
+        "more": {"sk-echo": ["sk-echo"]},
+    }
     mock_fetch.reply = _ok_response(
         {"results": [{"url": "https://example.com/a", "error": error}]}
     )
@@ -823,7 +828,7 @@ def test_batch_page_error_redacts_key(mock_fetch: FakeAPI, use_async: bool) -> N
         "status": 500,
         "code": "x",
         "message": "k ***",
-        "more": ["***"],
+        "more": {"***": ["***"]},
     }
 
 
@@ -869,13 +874,28 @@ def test_batch_that_fails_as_a_whole_returns_a_list(
     assert [page["url"] for page in pages] == urls
     assert all(page["error"]["code"] == "target_blocked" for page in pages)
     assert all(page["error"]["message"] == "site said no" for page in pages)
+    assert all(page["status"] == "no_content" for page in pages)
+
+
+def test_batch_that_fails_as_a_whole_caps_the_message(mock_fetch: FakeAPI) -> None:
+    mock_fetch.reply = _error_response(
+        502, {"type": "target_error", "message": "x" * 50_000, "retryable": False}
+    )
+    tool = KeenableFetch(api_key="fake-key")  # type: ignore[arg-type]
+    [page] = tool.invoke({"urls": ["https://example.com/a"]})
+    assert page["status"] == "failed"
+    assert len(page["error"]["message"]) < 1100
 
 
 @pytest.mark.parametrize("use_async", [False, True])
 def test_missing_ca_bundle_is_returned(
     mock_post: FakeAPI, monkeypatch: pytest.MonkeyPatch, use_async: bool
 ) -> None:
-    monkeypatch.setenv("SSL_CERT_FILE", "/nonexistent/ca.pem")
+    def fail(*_: Any, **__: Any) -> None:
+        raise FileNotFoundError("/gone/ca.pem")  # what httpx 0.28 raises
+
+    monkeypatch.setattr(httpx.Client, "__init__", fail)
+    monkeypatch.setattr(httpx.AsyncClient, "__init__", fail)
     tool = KeenableSearch(api_key="fake-key")  # type: ignore[arg-type]
     assert "SSL_CERT_FILE" in _call(tool, {"query": "q"}, use_async)
     assert not mock_post.requests

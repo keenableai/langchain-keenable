@@ -127,23 +127,23 @@ def _resolve_base_url() -> str:
 _MAX_ERROR_CHARS = 1000
 
 
+def _clean(value: Any, api_key: str | None) -> Any:
+    """``value`` with every string in it, field names included, redacted and capped."""
+    if isinstance(value, str):
+        text = _redact(value, api_key)
+        return (
+            text if len(text) <= _MAX_ERROR_CHARS else text[:_MAX_ERROR_CHARS] + "..."
+        )
+    if isinstance(value, list):
+        return [_clean(item, api_key) for item in value]
+    if isinstance(value, dict):
+        return {_clean(k, api_key): _clean(item, api_key) for k, item in value.items()}
+    return value
+
+
 def _tool_exception(message: str, api_key: str | None) -> ToolException:
     """A ``ToolException`` safe to show the agent: key redacted, length capped."""
-    text = _redact(message, api_key)
-    if len(text) > _MAX_ERROR_CHARS:
-        text = text[:_MAX_ERROR_CHARS] + "..."
-    return ToolException(text)
-
-
-def _redact_all(value: Any, api_key: str | None) -> Any:
-    """``value`` with the key redacted from every string inside it."""
-    if isinstance(value, str):
-        return _redact(value, api_key)
-    if isinstance(value, list):
-        return [_redact_all(item, api_key) for item in value]
-    if isinstance(value, dict):
-        return {k: _redact_all(item, api_key) for k, item in value.items()}
-    return value
+    return ToolException(_clean(message, api_key))
 
 
 _Client = TypeVar("_Client", Keenable, AsyncKeenable)
@@ -491,6 +491,20 @@ with warnings.catch_warnings():
         )
 
 
+# Error codes for which the API gives a page the status "no_content", not "failed".
+_NO_CONTENT_CODES = frozenset(
+    {
+        "page_not_found",
+        "target_blocked",
+        "target_paywalled",
+        "target_wrong_page",
+        "content_not_extracted",
+        "target_http_error",
+        "not_stored",
+    }
+)
+
+
 class KeenableFetch(_KeenableBaseTool):
     """Tool that fetches web pages via Keenable and returns their content as markdown.
 
@@ -539,8 +553,10 @@ class KeenableFetch(_KeenableBaseTool):
             )
             if isinstance(page, str):  # the call failed; this is why
                 print(page)
+            elif "structured" in page:
+                print(page["structured"])
             else:
-                print(page.get("structured") or page.get("answer_error"))
+                print(page.get("answer_error"))
     """
 
     name: str = "keenable_fetch"
@@ -584,7 +600,9 @@ class KeenableFetch(_KeenableBaseTool):
         if isinstance(targets, list):
             key = self._effective_key()
             return [
-                page.raw if page.error is None else _redact_all(page.raw, key)
+                page.raw
+                if page.error is None
+                else {**page.raw, "error": _clean(page.raw["error"], key)}
                 for page in response.results
             ]
         page = response.results[0]
@@ -606,11 +624,12 @@ class KeenableFetch(_KeenableBaseTool):
             "fix": error.fix,
             "retryable": error.retryable,
         }
-        entry = _redact_all(
+        entry = _clean(
             {name: value for name, value in fields.items() if value is not None},
             self._effective_key(),
         )
-        return [{"url": url, "error": dict(entry)} for url in urls]
+        status = "no_content" if error.code in _NO_CONTENT_CODES else "failed"
+        return [{"url": url, "status": status, "error": dict(entry)} for url in urls]
 
     def _run(
         self,
