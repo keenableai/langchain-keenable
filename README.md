@@ -70,14 +70,49 @@ page = tool.invoke({"url": "https://example.com/article"})
 print(page["title"], page["content"])
 ```
 
+Pass `urls` instead of `url` to read up to 20 pages in one call (10 without a key). You get a list in the same
+order; a page that could not be read has an `error` object instead of content:
+
+```python
+pages = tool.invoke({
+    "urls": ["https://example.com/a", "https://example.com/b"],
+    "prompt": "What does the Pro plan cost per seat?",
+    "max_chars": 2000,
+})
+if isinstance(pages, str):  # the whole call failed, e.g. a bad API key; this is why
+    raise SystemExit(pages)
+for page in pages:
+    print(page["url"], page["error"]["message"] if "error" in page else page["content"])
+```
+
+| Option | What it does |
+|---|---|
+| `max_chars` | The most characters of content to return for each page |
+| `prompt` | An instruction applied to every page; each page's `content` is then only the answer to it. It is sent to Keenable, so keep personal and confidential details out of it. Not available to zero-data-retention organizations |
+| `schema` | A JSON Schema; each page's answer is in `page["structured"]`, or `page["answer_error"]` says why there is none. For your own code: the model is not offered it |
+
+## Retries
+
+Both tools retry a rate limit (429) up to 4 times. The wait is the API's `Retry-After`, or exponential backoff when
+it sends none. A `Retry-After` over 60 seconds, such as the keyless hourly cap, is not waited out: the agent gets
+the error.
+
+`KeenableSearch` also retries 408, 5xx, timeouts and connection errors. `KeenableFetch` does not: the pages may
+already have been read and billed, and sending them again would bill them again. `timeout` (30 seconds by default)
+applies to each attempt.
+
+```python
+tool = KeenableSearch(max_retries=8)  # for many parallel calls; 0 turns retries off
+```
+
 ## Error handling
 
-Both tools set `handle_tool_error = True`: rate limits (429), auth (401) and credit (402) errors, network
+Both tools set `handle_tool_error = True`: rate limits (429) that outlast the retries, auth (401) and credit (402) errors, network
 timeouts and malformed responses are surfaced to the agent as an error **string** (carrying the backend's
 message) rather than raising and crashing the agent loop.
 
 ## Async
 
-Both tools implement `_arun`, so `await tool.ainvoke({...})` works (the request runs in a worker thread).
+Both tools are natively async: `await tool.ainvoke({...})`, also while waiting to retry, does not hold a thread.
 
 The tools can be bound to any LangChain chat model that supports tool calling and used within an agent.
