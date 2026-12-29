@@ -79,6 +79,8 @@ pages = tool.invoke({
     "prompt": "What does the Pro plan cost per seat?",
     "max_chars": 2000,
 })
+if isinstance(pages, str):  # the whole call failed, e.g. a bad API key; this is why
+    raise SystemExit(pages)
 for page in pages:
     print(page["url"], page["error"]["message"] if "error" in page else page["content"])
 ```
@@ -86,14 +88,16 @@ for page in pages:
 | Option | What it does |
 |---|---|
 | `max_chars` | The most characters of content to return for each page |
-| `prompt` | An instruction applied to every page; each page's `content` is then only the answer to it |
-| `schema` | A JSON Schema; each page's answer is in `page["structured"]`. For your own code: the model is not offered it |
+| `prompt` | An instruction applied to every page; each page's `content` is then only the answer to it. It is sent to Keenable, so keep personal and confidential details out of it. Not available to zero-data-retention organizations |
+| `schema` | A JSON Schema; each page's answer is in `page["structured"]`, or `page["answer_error"]` says why there is none. For your own code: the model is not offered it |
 
 ## Retries
 
-Rate limits (429), 408, 5xx, timeouts and connection errors are retried up to 4 times. The wait is the API's
+Rate limits (429), 408, 5xx, timeouts and connection errors are retried: up to 4 times
+for search and 2 for fetch. The wait is the API's
 `Retry-After`, or exponential backoff when it sends none. A `Retry-After` over 60 seconds, such as the keyless
 hourly cap, is not waited out: the agent gets the error. `timeout` (30 seconds by default) applies to each attempt.
+A fetch retried after a timeout sends every URL again and may be billed again.
 
 ```python
 tool = KeenableSearch(max_retries=8)  # for many parallel calls; 0 turns retries off

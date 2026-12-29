@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import os
 import socket
 import warnings
+from collections.abc import Iterator
+from contextlib import contextmanager
 from importlib import metadata
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, TypeVar
 from urllib.parse import urlsplit
 
 from keenable import (
@@ -15,6 +18,7 @@ from keenable import (
     FetchError,
     FetchResponse,
     Keenable,
+    KeenableAPIError,
     KeenableError,
     SearchResponse,
 )
@@ -25,6 +29,7 @@ from langchain_core.callbacks import (
 from langchain_core.tools import BaseTool, InjectedToolArg, ToolException
 from langchain_core.utils import secret_from_env
 from pydantic import BaseModel, Field, SecretStr
+from pydantic.json_schema import SkipJsonSchema
 
 try:
     _VERSION = metadata.version("langchain-keenable")
@@ -130,6 +135,20 @@ def _tool_exception(message: str, api_key: str | None) -> ToolException:
     return ToolException(text)
 
 
+def _redact_all(value: Any, api_key: str | None) -> Any:
+    """``value`` with the key redacted from every string inside it."""
+    if isinstance(value, str):
+        return _redact(value, api_key)
+    if isinstance(value, list):
+        return [_redact_all(item, api_key) for item in value]
+    if isinstance(value, dict):
+        return {k: _redact_all(item, api_key) for k, item in value.items()}
+    return value
+
+
+_Client = TypeVar("_Client", Keenable, AsyncKeenable)
+
+
 class _KeenableBaseTool(BaseTool):
     """Shared transport for the Keenable tools.
 
@@ -181,6 +200,31 @@ class _KeenableBaseTool(BaseTool):
 
     def _error(self, message: object) -> ToolException:
         return _tool_exception(str(message), self._effective_key())
+
+    @contextmanager
+    def _sdk_errors(self) -> Iterator[None]:
+        """Raise SDK errors as redacted ``ToolException``s.
+
+        ``from None``: the SDK's error can hold a key the server echoed, and a
+        chained cause would print it in the traceback.
+        """
+        try:
+            yield
+        except KeenableError as e:
+            raise self._error(e) from None
+
+    def _new_client(self, client_class: type[_Client]) -> _Client:
+        """Build a client. It loads the CA bundle, so keep it off the event loop."""
+        options = self._client_options()
+        try:
+            return client_class(**options)
+        except (OSError, ValueError, ImportError) as e:
+            # The text can hold proxy credentials, so only the type is shown.
+            msg = (
+                f"Could not set up the connection to Keenable ({type(e).__name__}). "
+                "Check SSL_CERT_FILE, SSL_CERT_DIR and the proxy environment variables."
+            )
+            raise ToolException(msg) from None
 
 
 _MAX_OBJECTIVE_CHARS = 1000
@@ -366,11 +410,8 @@ class KeenableSearch(_KeenableBaseTool):
             mode,
             objective,
         )
-        try:
-            with Keenable(**self._client_options()) as client:
-                response = client.search(**arguments)
-        except KeenableError as e:
-            raise self._error(e) from e
+        with self._sdk_errors(), self._new_client(Keenable) as client:
+            response = client.search(**arguments)
         return self._results(response)
 
     async def _arun(
@@ -396,11 +437,11 @@ class KeenableSearch(_KeenableBaseTool):
             mode,
             objective,
         )
-        try:
-            async with AsyncKeenable(**self._client_options()) as client:
+        with self._sdk_errors():
+            async with await asyncio.to_thread(
+                self._new_client, AsyncKeenable
+            ) as client:
                 response = await client.search(**arguments)
-        except KeenableError as e:
-            raise self._error(e) from e
         return self._results(response)
 
 
@@ -419,7 +460,8 @@ with warnings.catch_warnings():
         urls: list[str] | None = Field(
             default=None,
             description=(
-                "The URLs of the pages to read in one call, 1 to 20. "
+                "The URLs of the pages to read in one call: up to 20 with an API "
+                "key, 10 without. "
                 "Use instead of url."
             ),
         )
@@ -431,16 +473,21 @@ with warnings.catch_warnings():
             default=None,
             description=(
                 "An instruction applied to every page; each page's content is then "
-                "only the answer to it. Use it to get one detail from long pages."
+                "only the answer to it. Use it to get one detail from long pages. It "
+                "is sent to Keenable, so keep personal and confidential details "
+                "out of it."
             ),
         )
         # Injected: your code can pass it to invoke(), but the model is not
-        # offered it, as in the Keenable SDK's own fetch tool.
-        schema: Annotated[dict[str, Any] | None, InjectedToolArg] = Field(  # type: ignore[assignment]
-            default=None,
-            description=(
-                "A JSON Schema; each page's answer to it is in the page's 'structured'."
-            ),
+        # offered it, as in the Keenable SDK's own fetch tool. SkipJsonSchema is
+        # for adapters that read this class's JSON schema directly.
+        schema: Annotated[SkipJsonSchema[dict[str, Any] | None], InjectedToolArg] = (
+            Field(  # type: ignore[assignment]
+                default=None,
+                description=(
+                    "A JSON Schema; each page's answer is in the page's 'structured'."
+                ),
+            )
         )
 
 
@@ -490,18 +537,28 @@ class KeenableFetch(_KeenableBaseTool):
                     },
                 }
             )
-            page["structured"]
+            if isinstance(page, str):  # the call failed; this is why
+                print(page)
+            else:
+                print(page.get("structured") or page.get("answer_error"))
     """
 
     name: str = "keenable_fetch"
     description: str = (
         "Fetch web pages via Keenable and return their main content as markdown, "
         "along with the title, description, author, and publication date. "
-        "Pass url for one page, or urls for up to 20 pages in one call. "
+        "Pass url for one page, or urls for several in one call "
+        "(up to 20 with an API key, 10 without). "
         "Add a prompt to get back only the part you need from long pages. "
         "Use this to read pages found via search."
     )
     args_schema: type[BaseModel] = KeenableFetchInput
+
+    # The SDK's default, lower than for search: a retry after a timeout sends the
+    # whole batch again, and urls leaves less need for parallel calls.
+    max_retries: int = Field(default=2, ge=0)
+    """As for search, but 2 by default. A fetch that timed out may still have been
+    billed, and a retry sends every URL again; ``0`` turns retries off."""
 
     def _targets(self, url: str | None, urls: list[str] | None) -> str | list[str]:
         """The page or pages to fetch. Models fill unused arguments with "" or []."""
@@ -509,23 +566,51 @@ class KeenableFetch(_KeenableBaseTool):
             raise ToolException("Pass url for one page or urls for several, not both.")
         targets = urls or url
         if not targets:
-            raise ToolException("Pass url (one page) or urls (up to 20 pages).")
+            raise ToolException("Pass url (one page) or urls (several pages).")
         return targets
 
     def _pages(
         self, targets: str | list[str], response: FetchResponse
     ) -> dict[str, Any] | list[dict[str, Any]]:
         """The API's page objects, as sent: one for ``url``, a list for ``urls``."""
-        if not response.results:
+        # The SDK drops an entry that is not an object, which would move the pages
+        # after it to the wrong URL.
+        expected = len(targets) if isinstance(targets, list) else 1
+        if len(response.results) != expected:
             raise ToolException(
-                "Unexpected response from the Keenable API: no page in results"
+                "Unexpected response from the Keenable API: expected "
+                f"{expected} page(s) in results, got {len(response.results)}"
             )
         if isinstance(targets, list):
-            return [page.raw for page in response.results]
+            key = self._effective_key()
+            return [
+                page.raw if page.error is None else _redact_all(page.raw, key)
+                for page in response.results
+            ]
         page = response.results[0]
         if page.error is not None:
             raise self._error(_page_error_message(targets, page.error))
         return page.raw
+
+    def _all_failed(
+        self, urls: list[str], error: KeenableAPIError
+    ) -> list[dict[str, Any]]:
+        """One failed page per URL. When every page fails the same way, the API
+        answers the whole call with that one error instead of a list."""
+        fields = {
+            "status": error.status_code,
+            "error": error.error,
+            "message": error.body or error.error or "the page could not be read",
+            "type": error.type,
+            "code": error.code,
+            "fix": error.fix,
+            "retryable": error.retryable,
+        }
+        entry = _redact_all(
+            {name: value for name, value in fields.items() if value is not None},
+            self._effective_key(),
+        )
+        return [{"url": url, "error": dict(entry)} for url in urls]
 
     def _run(
         self,
@@ -538,13 +623,15 @@ class KeenableFetch(_KeenableBaseTool):
     ) -> dict[str, Any] | list[dict[str, Any]]:
         """Fetch pages and return their extracted content."""
         targets = self._targets(url, urls)
-        try:
-            with Keenable(**self._client_options()) as client:
+        with self._sdk_errors(), self._new_client(Keenable) as client:
+            try:
                 response = client.fetch(
                     targets, max_chars=max_chars, prompt=prompt, schema=schema
                 )
-        except KeenableError as e:
-            raise self._error(e) from e
+            except KeenableAPIError as e:
+                if isinstance(targets, str) or e.type != "target_error":
+                    raise
+                return self._all_failed(targets, e)
         return self._pages(targets, response)
 
     async def _arun(
@@ -558,13 +645,18 @@ class KeenableFetch(_KeenableBaseTool):
     ) -> dict[str, Any] | list[dict[str, Any]]:
         """Async fetch. Waiting to retry does not hold a thread."""
         targets = self._targets(url, urls)
-        try:
-            async with AsyncKeenable(**self._client_options()) as client:
-                response = await client.fetch(
-                    targets, max_chars=max_chars, prompt=prompt, schema=schema
-                )
-        except KeenableError as e:
-            raise self._error(e) from e
+        with self._sdk_errors():
+            async with await asyncio.to_thread(
+                self._new_client, AsyncKeenable
+            ) as client:
+                try:
+                    response = await client.fetch(
+                        targets, max_chars=max_chars, prompt=prompt, schema=schema
+                    )
+                except KeenableAPIError as e:
+                    if isinstance(targets, str) or e.type != "target_error":
+                        raise
+                    return self._all_failed(targets, e)
         return self._pages(targets, response)
 
 

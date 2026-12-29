@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import traceback
 from collections.abc import Callable
 from typing import Any
 
@@ -803,6 +804,85 @@ def test_fetch_ignores_the_unused_empty_argument(mock_fetch: FakeAPI) -> None:
 
 
 def test_schema_is_not_offered_to_the_model() -> None:
+    """Some adapters read args_schema, others tool_call_schema."""
     tool = KeenableFetch(api_key="fake-key")  # type: ignore[arg-type]
-    offered = tool.tool_call_schema.model_json_schema()["properties"]
-    assert set(offered) == {"url", "urls", "max_chars", "prompt"}
+    for model in (tool.tool_call_schema, tool.args_schema):
+        offered = model.model_json_schema()["properties"]
+        assert set(offered) == {"url", "urls", "max_chars", "prompt"}
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_batch_page_error_redacts_key(mock_fetch: FakeAPI, use_async: bool) -> None:
+    error = {"status": 500, "code": "x", "message": "k sk-echo", "more": ["sk-echo"]}
+    mock_fetch.reply = _ok_response(
+        {"results": [{"url": "https://example.com/a", "error": error}]}
+    )
+    tool = KeenableFetch(api_key="sk-echo")  # type: ignore[arg-type]
+    [page] = _call(tool, {"urls": ["https://example.com/a"]}, use_async)
+    assert page["error"] == {
+        "status": 500,
+        "code": "x",
+        "message": "k ***",
+        "more": ["***"],
+    }
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize(
+    ("tool_class", "args"),
+    [(KeenableSearch, {"query": "q"}), (KeenableFetch, {"url": "https://a.com"})],
+)
+def test_traceback_redacts_key(
+    mock_post: FakeAPI, tool_class: Any, args: dict[str, Any], use_async: bool
+) -> None:
+    mock_post.reply = _error_response(401, {"message": "bad key sk-echo"})
+    tool = tool_class(api_key="sk-echo", handle_tool_error=False)
+    with pytest.raises(ToolException) as caught:
+        _call(tool, args, use_async)
+    printed = "".join(traceback.format_exception(caught.value))
+    assert "bad key ***" in printed
+    assert "sk-echo" not in printed
+
+
+@pytest.mark.parametrize("results", [[None, _FAKE_PAGE], [_FAKE_PAGE], []])
+def test_fetch_page_count_mismatch_is_an_error(
+    mock_fetch: FakeAPI, results: list[Any]
+) -> None:
+    mock_fetch.reply = _ok_response({"results": results})
+    tool = KeenableFetch(api_key="fake-key")  # type: ignore[arg-type]
+    out = tool.invoke({"urls": ["https://example.com/a", "https://example.com/b"]})
+    assert "expected 2 page(s)" in out
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_batch_that_fails_as_a_whole_returns_a_list(
+    mock_fetch: FakeAPI, use_async: bool
+) -> None:
+    """The API answers with one error when every page failed the same way."""
+    mock_fetch.reply = _error_response(
+        403,
+        {"code": "target_blocked", "type": "target_error", "message": "site said no"},
+    )
+    tool = KeenableFetch(api_key="fake-key")  # type: ignore[arg-type]
+    urls = ["https://example.com/a", "https://example.com/b"]
+    pages = _call(tool, {"urls": urls}, use_async)
+    assert [page["url"] for page in pages] == urls
+    assert all(page["error"]["code"] == "target_blocked" for page in pages)
+    assert all(page["error"]["message"] == "site said no" for page in pages)
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_missing_ca_bundle_is_returned(
+    mock_post: FakeAPI, monkeypatch: pytest.MonkeyPatch, use_async: bool
+) -> None:
+    monkeypatch.setenv("SSL_CERT_FILE", "/nonexistent/ca.pem")
+    tool = KeenableSearch(api_key="fake-key")  # type: ignore[arg-type]
+    assert "SSL_CERT_FILE" in _call(tool, {"query": "q"}, use_async)
+    assert not mock_post.requests
+
+
+def test_fetch_retries_less_than_search(mock_fetch: FakeAPI) -> None:
+    mock_fetch.reply = httpx.ReadTimeout("timed out")
+    tool = KeenableFetch(api_key="fake-key")  # type: ignore[arg-type]
+    assert isinstance(tool.invoke({"url": "https://example.com/a"}), str)
+    assert len(mock_fetch.requests) == 3
