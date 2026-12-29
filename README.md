@@ -93,11 +93,13 @@ for page in pages:
 
 ## Retries
 
-Rate limits (429), 408, 5xx, timeouts and connection errors are retried: up to 4 times
-for search and 2 for fetch. The wait is the API's
-`Retry-After`, or exponential backoff when it sends none. A `Retry-After` over 60 seconds, such as the keyless
-hourly cap, is not waited out: the agent gets the error. `timeout` (30 seconds by default) applies to each attempt.
-A fetch retried after a timeout sends every URL again and may be billed again.
+Both tools retry a rate limit (429) up to 4 times. The wait is the API's `Retry-After`, or exponential backoff when
+it sends none. A `Retry-After` over 60 seconds, such as the keyless hourly cap, is not waited out: the agent gets
+the error.
+
+`KeenableSearch` also retries 408, 5xx, timeouts and connection errors. `KeenableFetch` does not: the pages may
+already have been read and billed, and sending them again would bill them again. `timeout` (30 seconds by default)
+applies to each attempt.
 
 ```python
 tool = KeenableSearch(max_retries=8)  # for many parallel calls; 0 turns retries off

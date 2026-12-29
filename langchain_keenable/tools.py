@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import os
+import random
 import socket
+import time
 import warnings
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -52,6 +54,9 @@ _BASE_URL_ENV = "KEENABLE_API_URL"
 # More than the SDK's 2: agents call tools in parallel, and at 10 requests per
 # second each retry lets about 10 more waiting calls through.
 _DEFAULT_MAX_RETRIES = 4
+
+# A longer Retry-After is not waited out, as in the SDK.
+_MAX_RETRY_AFTER = 60
 
 
 def _candidate_ips(host: str) -> list[ipaddress.IPv4Address | ipaddress.IPv6Address]:
@@ -570,11 +575,32 @@ class KeenableFetch(_KeenableBaseTool):
     )
     args_schema: type[BaseModel] = KeenableFetchInput
 
-    # The SDK's default, lower than for search: a retry after a timeout sends the
-    # whole batch again, and urls leaves less need for parallel calls.
-    max_retries: int = Field(default=2, ge=0)
-    """As for search, but 2 by default. A fetch that timed out may still have been
-    billed, and a retry sends every URL again; ``0`` turns retries off."""
+    max_retries: int = Field(default=_DEFAULT_MAX_RETRIES, ge=0)
+    """How many times to retry a rate limit (429); ``0`` turns retries off. The wait
+    is as for search. Nothing else is retried: after a timeout, a lost connection or
+    a 5xx the pages may have been read and billed, and sending them again would bill
+    them again."""
+
+    def _client_options(self) -> dict[str, Any]:
+        # The SDK would also retry timeouts and 5xx; _retry_wait decides here.
+        return {**super()._client_options(), "max_retries": 0}
+
+    def _retry_wait(self, error: KeenableAPIError, retry: int) -> float | None:
+        """Seconds to wait before retry number ``retry`` (from 0), or None to give up.
+
+        Only an HTTP 429 is retried: the API refused the call before reading a page.
+        """
+        if (
+            retry >= self.max_retries
+            or error.status_code != 429
+            or error.type == "target_error"
+            or error.retryable is False
+        ):
+            return None
+        wait = error.retry_after_seconds
+        if wait is None:
+            return min(0.5 * 2 ** min(retry, 4), 8.0) * random.uniform(0.75, 1)
+        return wait if wait <= _MAX_RETRY_AFTER else None
 
     def _targets(self, url: str | None, urls: list[str] | None) -> str | list[str]:
         """The page or pages to fetch. Models fill unused arguments with "" or []."""
@@ -613,11 +639,13 @@ class KeenableFetch(_KeenableBaseTool):
             raise self._error(_page_error_message(targets, page.error))
         return page.raw
 
-    def _all_failed(
-        self, urls: list[str], error: KeenableAPIError
+    def _failed_call(
+        self, urls: str | list[str], error: KeenableAPIError
     ) -> list[dict[str, Any]]:
-        """One failed page per URL. When every page fails the same way, the API
-        answers the whole call with that one error instead of a list."""
+        """Raise ``error``, or return one failed page per URL. When every page fails
+        the same way, the API answers the whole call with that one error."""
+        if isinstance(urls, str) or error.type != "target_error":
+            raise error
         fields = {
             "status": error.status_code,
             "error": error.error,
@@ -645,16 +673,22 @@ class KeenableFetch(_KeenableBaseTool):
     ) -> dict[str, Any] | list[dict[str, Any]]:
         """Fetch pages and return their extracted content."""
         targets = self._targets(url, urls)
+        options: dict[str, Any] = {
+            "max_chars": max_chars,
+            "prompt": prompt,
+            "schema": schema,
+        }
         with self._sdk_errors(), self._new_client(Keenable) as client:
-            try:
-                response = client.fetch(
-                    targets, max_chars=max_chars, prompt=prompt, schema=schema
-                )
-            except KeenableAPIError as e:
-                if isinstance(targets, str) or e.type != "target_error":
-                    raise
-                return self._all_failed(targets, e)
-        return self._pages(targets, response)
+            retry = 0
+            while True:
+                try:
+                    return self._pages(targets, client.fetch(targets, **options))
+                except KeenableAPIError as e:
+                    wait = self._retry_wait(e, retry)
+                    if wait is None:
+                        return self._failed_call(targets, e)
+                    time.sleep(wait)
+                    retry += 1
 
     async def _arun(
         self,
@@ -667,19 +701,26 @@ class KeenableFetch(_KeenableBaseTool):
     ) -> dict[str, Any] | list[dict[str, Any]]:
         """Async fetch. Waiting to retry does not hold a thread."""
         targets = self._targets(url, urls)
+        options: dict[str, Any] = {
+            "max_chars": max_chars,
+            "prompt": prompt,
+            "schema": schema,
+        }
         with self._sdk_errors():
             async with await asyncio.to_thread(
                 self._new_client, AsyncKeenable
             ) as client:
-                try:
-                    response = await client.fetch(
-                        targets, max_chars=max_chars, prompt=prompt, schema=schema
-                    )
-                except KeenableAPIError as e:
-                    if isinstance(targets, str) or e.type != "target_error":
-                        raise
-                    return self._all_failed(targets, e)
-        return self._pages(targets, response)
+                retry = 0
+                while True:
+                    try:
+                        response = await client.fetch(targets, **options)
+                        return self._pages(targets, response)
+                    except KeenableAPIError as e:
+                        wait = self._retry_wait(e, retry)
+                        if wait is None:
+                            return self._failed_call(targets, e)
+                        await asyncio.sleep(wait)
+                        retry += 1
 
 
 def _page_error_message(url: str, error: FetchError) -> str:

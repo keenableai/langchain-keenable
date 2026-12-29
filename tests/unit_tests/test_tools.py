@@ -903,8 +903,40 @@ def test_missing_ca_bundle_is_returned(
     assert not mock_post.requests
 
 
-def test_fetch_retries_less_than_search(mock_fetch: FakeAPI) -> None:
-    mock_fetch.reply = httpx.ReadTimeout("timed out")
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize(
+    "reply",
+    [
+        httpx.ReadTimeout("timed out"),
+        httpx.ReadError("connection lost"),
+        _error_response(503, {"retryable": True}),
+        _error_response(408, {"retryable": True}),
+    ],
+)
+def test_fetch_that_may_have_been_billed_is_not_sent_again(
+    mock_fetch: FakeAPI, reply: Reply, use_async: bool
+) -> None:
+    mock_fetch.reply = reply
     tool = KeenableFetch(api_key="fake-key")  # type: ignore[arg-type]
-    assert isinstance(tool.invoke({"url": "https://example.com/a"}), str)
-    assert len(mock_fetch.requests) == 3
+    assert isinstance(_call(tool, {"url": "https://example.com/a"}, use_async), str)
+    assert len(mock_fetch.requests) == 1
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_fetch_rate_limit_retries_run_out(mock_fetch: FakeAPI, use_async: bool) -> None:
+    mock_fetch.reply = _error_response(429, _RATE_LIMITED)
+    tool = KeenableFetch(api_key="fake-key")  # type: ignore[arg-type]
+    assert "(429)" in _call(tool, {"url": "https://example.com/a"}, use_async)
+    assert len(mock_fetch.requests) == 5
+    assert mock_fetch.waits == sorted(mock_fetch.waits)
+    assert 0 < mock_fetch.waits[0] <= 0.5
+
+
+@pytest.mark.parametrize(("max_retries", "retry_after"), [(0, 1), (4, 1800)])
+def test_fetch_gives_up_at_once(
+    mock_fetch: FakeAPI, max_retries: int, retry_after: int
+) -> None:
+    mock_fetch.reply = _rate_limited(retry_after)
+    tool = KeenableFetch(api_key="fake-key", max_retries=max_retries)  # type: ignore[arg-type]
+    assert "(429)" in tool.invoke({"url": "https://example.com/a"})
+    assert len(mock_fetch.requests) == 1
