@@ -127,23 +127,22 @@ def _resolve_base_url() -> str:
 _MAX_ERROR_CHARS = 1000
 
 
-def _clean(value: Any, api_key: str | None) -> Any:
-    """``value`` with every string in it, field names included, redacted and capped."""
+def _clean(value: Any, api_key: str | None, *, cap: bool = True) -> Any:
+    """``value`` with the key redacted from every string in it, field names
+    included, and with ``cap`` each string value cut to the length limit."""
     if isinstance(value, str):
         text = _redact(value, api_key)
-        return (
-            text if len(text) <= _MAX_ERROR_CHARS else text[:_MAX_ERROR_CHARS] + "..."
-        )
+        if cap and len(text) > _MAX_ERROR_CHARS:
+            text = text[:_MAX_ERROR_CHARS] + "..."
+        return text
     if isinstance(value, list):
-        return [_clean(item, api_key) for item in value]
+        return [_clean(item, api_key, cap=cap) for item in value]
     if isinstance(value, dict):
-        return {_clean(k, api_key): _clean(item, api_key) for k, item in value.items()}
+        return {
+            _redact(name, api_key): _clean(item, api_key, cap=cap)
+            for name, item in value.items()
+        }
     return value
-
-
-def _tool_exception(message: str, api_key: str | None) -> ToolException:
-    """A ``ToolException`` safe to show the agent: key redacted, length capped."""
-    return ToolException(_clean(message, api_key))
 
 
 _Client = TypeVar("_Client", Keenable, AsyncKeenable)
@@ -199,7 +198,8 @@ class _KeenableBaseTool(BaseTool):
         }
 
     def _error(self, message: object) -> ToolException:
-        return _tool_exception(str(message), self._effective_key())
+        """A ``ToolException`` safe to show the agent."""
+        return ToolException(_clean(str(message), self._effective_key()))
 
     @contextmanager
     def _sdk_errors(self) -> Iterator[None]:
@@ -602,7 +602,10 @@ class KeenableFetch(_KeenableBaseTool):
             return [
                 page.raw
                 if page.error is None
-                else {**page.raw, "error": _clean(page.raw["error"], key)}
+                else {
+                    **_clean(page.raw, key, cap=False),
+                    "error": _clean(page.raw["error"], key),
+                }
                 for page in response.results
             ]
         page = response.results[0]

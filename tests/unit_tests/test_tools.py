@@ -819,11 +819,13 @@ def test_batch_page_error_redacts_key(mock_fetch: FakeAPI, use_async: bool) -> N
         "message": "k sk-echo",
         "more": {"sk-echo": ["sk-echo"]},
     }
-    mock_fetch.reply = _ok_response(
-        {"results": [{"url": "https://example.com/a", "error": error}]}
-    )
+    long_url = "https://example.com/" + "a" * 2000
+    result = {"url": long_url, "error": error, "sent": {"X-API-Key": "sk-echo"}}
+    mock_fetch.reply = _ok_response({"results": [result]})
     tool = KeenableFetch(api_key="sk-echo")  # type: ignore[arg-type]
-    [page] = _call(tool, {"urls": ["https://example.com/a"]}, use_async)
+    [page] = _call(tool, {"urls": [long_url]}, use_async)
+    assert page["url"] == long_url
+    assert "sk-echo" not in json.dumps(page)
     assert page["error"] == {
         "status": 500,
         "code": "x",
